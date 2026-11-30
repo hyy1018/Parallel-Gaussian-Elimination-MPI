@@ -83,10 +83,9 @@ void eliminate_row(double* A, int m, int n, int k, int i) {
 	}
 }
 
-double gaussian_serial(double* A, double* x, int n) {
+void forward_elimination(double* A, int n) {
 
 	int m = n + 1;
-	double time = MPI_Wtime();
 
 	for (int k = 0; k < n; k++) {
 
@@ -108,6 +107,11 @@ double gaussian_serial(double* A, double* x, int n) {
 			eliminate_row(A, m, n, k, i);
 		}
 	}
+}
+
+void back_substitution(double* A, double* x, int n) {
+
+	int m = n + 1;
 
 	for (int k = n - 1; k >= 0; k--) {
 		x[k] = A[k * m + n] / A[k * m + k];
@@ -115,6 +119,14 @@ double gaussian_serial(double* A, double* x, int n) {
 			A[i * m + n] -= A[i * m + k] * x[k];
 		}
 	}
+}
+
+double gaussian_serial(double* A, double* x, int n) {
+
+	double time = MPI_Wtime();
+
+	forward_elimination(A, n);
+	back_substitution(A, x, n);
 
 	time = MPI_Wtime() - time;
 	return time;
@@ -321,15 +333,114 @@ double gaussian_mpi_interleaved(double* A, double* x, int n) {
 
 ////// main
 
+constexpr int LINE_WIDTH = 112;
+constexpr int DEMO_N = 4;
+constexpr double TOLERANCE = 1e-6;
+
 typedef double (*mpi_func)(double*, double*, int);
 
 const char* version_names[] = { "MPI sectioned", "MPI interleaved" };
 mpi_func versions[] = { gaussian_mpi_sectioned, gaussian_mpi_interleaved };
+int num_versions = sizeof(versions) / sizeof(versions[0]);
 
-void release_other_ranks(int size) {
+int world_rank = 0;
+int world_size = 1;
+char processor_name[MPI_MAX_PROCESSOR_NAME];
+FILE* csv = nullptr;
+
+struct Summary {
+	int total_checks;
+	int passed_checks;
+	double best_size_speedup;
+	const char* best_size_version;
+	int best_size_n;
+};
+
+void print_line(char c) {
+
+	for (int i = 0; i < LINE_WIDTH; i++) putchar(c);
+	putchar('\n');
+}
+
+void print_center(const char* text) {
+
+	int pad = (LINE_WIDTH - (int)strlen(text)) / 2;
+	if (pad < 0) pad = 0;
+	printf("%*s%s\n", pad, "", text);
+}
+
+void print_title(const char* text) {
+
+	printf("\n");
+	print_line('=');
+	print_center(text);
+	print_line('=');
+}
+
+void print_subtitle(const char* text) {
+
+	printf("\n %s\n", text);
+	print_line('-');
+}
+
+void print_progress(const char* text) {
+
+	printf(" Running %-40s\r", text);
+	fflush(stdout);
+}
+
+const char* pass_fail(double error) {
+	return error < TOLERANCE ? "PASS" : "FAIL";
+}
+
+void record_check(Summary& sum, double error) {
+
+	sum.total_checks++;
+	if (error < TOLERANCE) sum.passed_checks++;
+}
+
+void print_equations(double* A, int n) {
+
+	int m = n + 1;
+
+	for (int i = 0; i < n; i++) {
+		printf("   ");
+		for (int j = 0; j < n; j++) {
+			double v = A[i * m + j];
+			if (j == 0) printf("%8.3f x%d", v, j + 1);
+			else printf("  %c %7.3f x%d", v < 0 ? '-' : '+', fabs(v), j + 1);
+		}
+		printf("  = %9.3f\n", A[i * m + n]);
+	}
+}
+
+void print_matrix(double* A, int n) {
+
+	int m = n + 1;
+
+	for (int i = 0; i < n; i++) {
+		printf("   [");
+		for (int j = 0; j < n; j++) {
+			double v = A[i * m + j];
+			printf(" %9.3f", fabs(v) < 1e-12 ? 0.0 : v);
+		}
+		printf("   | %10.3f ]\n", A[i * m + n]);
+	}
+}
+
+void print_solution(const char* name, double* x, double* x_true, int n, bool show_check) {
+
+	printf("   %-24s x = [", name);
+	for (int i = 0; i < n; i++) printf(" %10.6f", x[i]);
+	printf(" ]");
+	if (show_check) printf("   %s", pass_fail(max_difference(x, x_true, n)));
+	printf("\n");
+}
+
+void release_other_ranks() {
 
 	int signal = 1;
-	for (int r = 1; r < size; r++) {
+	for (int r = 1; r < world_size; r++) {
 		MPI_Send(&signal, 1, MPI_INT, r, 99, MPI_COMM_WORLD);
 	}
 }
@@ -368,45 +479,91 @@ double run_mpi(int v, double* A_orig, double* x, int n) {
 	return total / NUM_RUNS;
 }
 
-int main(int argc, char** argv) {
+void run_demo(Summary& sum) {
 
-	int rank, size, name_len;
-	char processor_name[MPI_MAX_PROCESSOR_NAME];
+	int n = DEMO_N;
+	size_t elems = (size_t)n * (n + 1);
 
-	MPI_Init(&argc, &argv);
-	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-	MPI_Comm_size(MPI_COMM_WORLD, &size);
-	MPI_Get_processor_name(processor_name, &name_len);
+	double* A_orig = nullptr;
+	double* A = nullptr;
+	double* x_true = nullptr;
+	double* x_serial = nullptr;
+	double* x_par = new double[n];
+
+	if (world_rank == 0) {
+
+		A_orig = new double[elems];
+		A = new double[elems];
+		x_true = new double[n];
+		x_serial = new double[n];
+
+		generate_system(A_orig, x_true, n);
+
+		print_title("PART 1 : SMALL EXAMPLE (4 x 4 SYSTEM OF LINEAR EQUATIONS)");
+
+		printf("\n Solve the following system of linear equations:\n\n");
+		print_equations(A_orig, n);
+
+		print_subtitle("Augmented matrix [ A | b ]");
+		print_matrix(A_orig, n);
+
+		memcpy(A, A_orig, elems * sizeof(double));
+		forward_elimination(A, n);
+
+		print_subtitle("After forward elimination with partial pivoting (upper triangular matrix)");
+		print_matrix(A, n);
+
+		back_substitution(A, x_serial, n);
+
+		print_subtitle("Solution after back substitution");
+		print_solution("Exact solution", x_true, x_true, n, false);
+		print_solution("Sequential", x_serial, x_true, n, true);
+		record_check(sum, max_difference(x_serial, x_true, n));
+	}
+
+	if (n % world_size == 0) {
+		for (int v = 0; v < num_versions; v++) {
+			versions[v](A_orig, x_par, n);
+			if (world_rank == 0) {
+				char name[64];
+				sprintf_s(name, "%s (%d proc)", version_names[v], world_size);
+				print_solution(name, x_par, x_true, n, true);
+				record_check(sum, max_difference(x_par, x_true, n));
+			}
+		}
+	}
+	else if (world_rank == 0) {
+		printf("   (MPI versions are skipped here because %d rows cannot be shared equally by %d processes.)\n",
+			n, world_size);
+	}
+
+	if (world_rank == 0) {
+		delete[] A_orig;
+		delete[] A;
+		delete[] x_true;
+		delete[] x_serial;
+	}
+	delete[] x_par;
+}
+
+void run_size_test(Summary& sum) {
 
 	int num_sizes = sizeof(matrix_sizes) / sizeof(matrix_sizes[0]);
-	int num_versions = sizeof(versions) / sizeof(versions[0]);
 
-	FILE* csv = nullptr;
-
-	if (rank == 0) {
-
-		FILE* check = nullptr;
-		bool new_file = (fopen_s(&check, "results_mpi.csv", "r") != 0);
-		if (check) fclose(check);
-
-		fopen_s(&csv, "results_mpi.csv", "a");
-		if (csv && new_file) {
-			fprintf(csv, "n,version,processes,time,speedup,efficiency,max_diff_vs_serial,residual\n");
-		}
-
-		printf("=====================================================================================\n");
-		printf("  Gaussian Elimination with Partial Pivoting : Sequential vs MPI\n");
-		printf("  Processes = %d, processor = %s, average of %d runs\n", size, processor_name, NUM_RUNS);
-		printf("=====================================================================================\n");
+	if (world_rank == 0) {
+		char title[128];
+		sprintf_s(title, "PART 2 : PERFORMANCE TEST - DIFFERENT MATRIX SIZES (%d PROCESSES)", world_size);
+		print_title(title);
 	}
 
 	for (int s = 0; s < num_sizes; s++) {
 
 		int n = matrix_sizes[s];
 
-		if (n % size != 0) {
-			if (rank == 0) {
-				printf("\n n = %d cannot be divided equally by %d processes, skipped.\n", n, size);
+		if (n % world_size != 0) {
+			if (world_rank == 0) {
+				printf("\n Matrix size %d x %d skipped: %d rows cannot be shared equally by %d processes.\n",
+					n, n, n, world_size);
 			}
 			continue;
 		}
@@ -419,7 +576,7 @@ int main(int argc, char** argv) {
 		double* x_par = new double[n];
 		double ts = 0.0;
 
-		if (rank == 0) {
+		if (world_rank == 0) {
 
 			A_orig = new double[elems];
 			A = new double[elems];
@@ -427,19 +584,26 @@ int main(int argc, char** argv) {
 			x_serial = new double[n];
 
 			generate_system(A_orig, x_true, n);
+
+			char subtitle[64];
+			sprintf_s(subtitle, "Matrix size : %d x %d", n, n);
+			print_subtitle(subtitle);
+			printf(" %-24s %10s %12s %10s %11s %12s %12s %7s\n",
+				"Version", "Processes", "Time (s)", "Speedup", "Efficiency", "Max error", "Residual", "Check");
+			print_line('-');
+
+			print_progress("Sequential ...");
 			ts = run_serial(A_orig, A, x_serial, n);
-			release_other_ranks(size);
+			release_other_ranks();
 
-			printf("\n-------------------------------------------------------------------------------------\n");
-			printf(" n = %d\n", n);
-			printf("-------------------------------------------------------------------------------------\n");
-			printf(" %-20s %9s %12s %10s %11s %14s %12s\n",
-				"Version", "Processes", "Time (s)", "Speedup", "Efficiency", "Diff vs serial", "Residual");
-			printf(" %-20s %9d %12.6f %10s %11s %14s %12.3e\n",
-				"Sequential", 1, ts, "1.000", "-", "-", residual(A_orig, x_serial, n));
-			printf("   (error vs exact solution = %.3e)\n", max_difference(x_serial, x_true, n));
+			double err = max_difference(x_serial, x_true, n);
+			double res = residual(A_orig, x_serial, n);
 
-			if (csv) fprintf(csv, "%d,Sequential,1,%f,1,1,0,%e\n", n, ts, residual(A_orig, x_serial, n));
+			printf(" %-24s %10d %12.6f %10s %11s %12.3e %12.3e %7s\n",
+				"Sequential", 1, ts, "1.000", "-", err, res, pass_fail(err));
+			record_check(sum, err);
+
+			if (csv) fprintf(csv, "%d,Sequential,1,%f,1,1,%e,%e\n", n, ts, err, res);
 		}
 		else {
 			wait_for_rank0();
@@ -447,24 +611,37 @@ int main(int argc, char** argv) {
 
 		for (int v = 0; v < num_versions; v++) {
 
+			if (world_rank == 0) {
+				char progress[64];
+				sprintf_s(progress, "%s ...", version_names[v]);
+				print_progress(progress);
+			}
+
 			double tp = run_mpi(v, A_orig, x_par, n);
 
-			if (rank == 0) {
+			if (world_rank == 0) {
 
 				double S = ts / tp;
-				double E = S / size;
+				double E = S / world_size;
 				double diff = max_difference(x_serial, x_par, n);
 				double res = residual(A_orig, x_par, n);
 
-				printf(" %-20s %9d %12.6f %10.3f %10.1f%% %14.3e %12.3e\n",
-					version_names[v], size, tp, S, E * 100, diff, res);
+				printf(" %-24s %10d %12.6f %10.3f %10.1f%% %12.3e %12.3e %7s\n",
+					version_names[v], world_size, tp, S, E * 100, diff, res, pass_fail(diff));
+				record_check(sum, diff);
+
+				if (S > sum.best_size_speedup) {
+					sum.best_size_speedup = S;
+					sum.best_size_version = version_names[v];
+					sum.best_size_n = n;
+				}
 
 				if (csv) fprintf(csv, "%d,%s,%d,%f,%f,%f,%e,%e\n",
-					n, version_names[v], size, tp, S, E, diff, res);
+					n, version_names[v], world_size, tp, S, E, diff, res);
 			}
 		}
 
-		if (rank == 0) {
+		if (world_rank == 0) {
 			delete[] A_orig;
 			delete[] A;
 			delete[] x_true;
@@ -473,10 +650,136 @@ int main(int argc, char** argv) {
 		delete[] x_par;
 	}
 
-	if (rank == 0 && csv) {
-		fclose(csv);
-		printf("\nResults appended to results_mpi.csv\n");
+	if (world_rank == 0) {
+		printf("\n Max error : Sequential is compared with the exact solution, MPI versions are compared with Sequential.\n");
 	}
+}
+
+void print_summary(Summary& sum, double total_time) {
+
+	print_title("SUMMARY");
+
+	printf("\n   %-32s : %.3fx  (%s, n = %d, %d processes)\n",
+		"Highest speedup (Part 2)", sum.best_size_speedup, sum.best_size_version, sum.best_size_n, world_size);
+	printf("   %-32s : %d\n", "Processes used", world_size);
+	printf("   %-32s : %s  (%d / %d results correct)\n",
+		"Verification", sum.passed_checks == sum.total_checks ? "ALL PASS" : "SOME FAILED",
+		sum.passed_checks, sum.total_checks);
+	printf("   %-32s : results_mpi.csv (appended)\n", "Results saved to");
+	printf("   %-32s : %.1f s\n", "Total running time", total_time);
+	printf("   %-32s : run run_mpi.bat to test 1, 2, 4, 8 and 16 processes\n", "Scalability test");
+
+	print_title("COMPUTATION COMPLETED");
+}
+
+void run_gaussian_mpi() {
+
+	Summary sum = { 0, 0, 0.0, "-", 0 };
+	double start = MPI_Wtime();
+
+	if (world_rank == 0) {
+
+		FILE* check = nullptr;
+		bool new_file = (fopen_s(&check, "results_mpi.csv", "r") != 0);
+		if (check) fclose(check);
+
+		fopen_s(&csv, "results_mpi.csv", "a");
+		if (csv && new_file) {
+			fprintf(csv, "n,version,processes,time,speedup,efficiency,max_error,residual\n");
+		}
+	}
+
+	run_demo(sum);
+	run_size_test(sum);
+
+	if (world_rank == 0) {
+		if (csv) {
+			fclose(csv);
+			csv = nullptr;
+		}
+		print_summary(sum, MPI_Wtime() - start);
+	}
+}
+
+void print_banner() {
+
+	int num_sizes = sizeof(matrix_sizes) / sizeof(matrix_sizes[0]);
+
+	printf("\n");
+	print_line('=');
+	print_center("GAUSSIAN ELIMINATION SYSTEM");
+	print_center("Sequential vs MPI  |  Gaussian Elimination with Partial Pivoting");
+	print_line('=');
+
+	printf(" System information\n");
+	printf("   %-22s : %d\n", "MPI processes", world_size);
+	printf("   %-22s : %s\n", "Processor name", processor_name);
+	printf("   %-22s :", "Matrix sizes");
+	for (int s = 0; s < num_sizes; s++) printf(" %d", matrix_sizes[s]);
+	printf("\n");
+	printf("   %-22s : %d (average time is reported)\n", "Runs per result", NUM_RUNS);
+	print_line('=');
+}
+
+int show_menu() {
+
+	int choice = 0;
+
+	printf("\n");
+	print_line('-');
+	print_center("MAIN MENU");
+	print_line('-');
+	printf("   [1] START GAUSSIAN WITH MPI\n");
+	printf("   [2] END\n");
+	print_line('-');
+	printf(" Enter your choice: ");
+	fflush(stdout);
+
+	int result = scanf_s("%d", &choice);
+
+	if (result == EOF) {
+		return 2;
+	}
+	if (result != 1) {
+		int c;
+		while ((c = getchar()) != '\n' && c != EOF);
+		return 0;
+	}
+	return choice;
+}
+
+int main(int argc, char** argv) {
+
+	int name_len;
+	int choice = 0;
+
+	MPI_Init(&argc, &argv);
+	MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+	MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+	MPI_Get_processor_name(processor_name, &name_len);
+
+	if (world_rank == 0) {
+		print_banner();
+	}
+
+	do {
+		if (world_rank == 0) {
+			choice = show_menu();
+		}
+
+		MPI_Bcast(&choice, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+		if (choice == 1) {
+			run_gaussian_mpi();
+		}
+		else if (world_rank == 0) {
+			if (choice == 2) print_title("PROGRAM ENDED");
+			else printf(" Invalid choice, please enter 1 or 2.\n");
+		}
+
+		MPI_Barrier(MPI_COMM_WORLD);
+
+	} while (choice != 2);
 
 	MPI_Finalize();
 
